@@ -260,6 +260,8 @@ document.addEventListener('DOMContentLoaded', () => {
   initFaq();
   initTariffSwitcher();
   initModals();
+  initAccessibleValidation();
+  initHumanCaptchas();
   initForms();
   initTimer();
 });
@@ -772,6 +774,11 @@ function openOrderModal(planName, planPrice) {
   });
 
   orderModal?.showModal();
+  const orderForm = document.getElementById('orderForm');
+  if (orderForm) {
+    orderForm.dataset.openedAt = String(Date.now());
+    resetFormCaptcha(orderForm);
+  }
   setTimeout(() => {
     document.getElementById('orderEmail')?.focus();
   }, 120);
@@ -946,6 +953,225 @@ async function sendTelegramOrderNotification(orderData) {
 }
 
 // ==========================================================================
+// Accessible Validation & Human Verification Captcha (All Forms)
+// ==========================================================================
+const captchaStateMap = new WeakMap();
+
+function initAccessibleValidation() {
+  const supportsUserInvalid = typeof CSS !== 'undefined' && CSS.supports && CSS.supports('selector(:user-invalid)');
+  const dirtyState = new WeakMap();
+  const flagged = new WeakSet();
+  const announced = new WeakSet();
+
+  const linkError = (el, shown) => {
+    const errorId = el.dataset?.error;
+    if (!errorId) return;
+    const ids = (el.getAttribute('aria-describedby') || '')
+      .split(/\s+/)
+      .filter((id) => id && id !== errorId);
+    if (shown) ids.push(errorId);
+    if (ids.length) el.setAttribute('aria-describedby', ids.join(' '));
+    else el.removeAttribute('aria-describedby');
+  };
+
+  const announcer = document.createElement('div');
+  announcer.setAttribute('aria-live', 'polite');
+  announcer.classList.add('visually-hidden');
+  document.body.append(announcer);
+  let announceTimer;
+  let announcedField;
+
+  const spokenText = (node) => {
+    const copy = node.cloneNode(true);
+    copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove());
+    copy.querySelectorAll('[role="img"][aria-label]').forEach((n) => {
+      n.replaceWith(`${n.getAttribute('aria-label')}: `);
+    });
+    return copy.textContent.replace(/\s+/g, ' ').trim();
+  };
+
+  const announceError = (el) => {
+    const error = document.getElementById(el.dataset.error);
+    if (!error) return;
+    const label = el.labels?.[0] ? `${spokenText(el.labels[0])}: ` : '';
+    clearTimeout(announceTimer);
+    announcer.textContent = '';
+    announcedField = el;
+    announceTimer = setTimeout(() => {
+      announcer.textContent = label + spokenText(error);
+    }, 500);
+  };
+
+  const syncFieldState = (el, announce = false) => {
+    if (!el || !el.matches?.('input, select, textarea')) return;
+    if (el.type === 'hidden' || el.closest('.hp-field')) return;
+
+    let isInvalid = false;
+    if (supportsUserInvalid) {
+      isInvalid = el.matches(':user-invalid');
+    } else {
+      const st = dirtyState.get(el);
+      isInvalid = Boolean(st && st.hasInteracted && st.hasBlurred && !el.validity.valid);
+      el.classList.toggle('user-invalid-fallback', isInvalid);
+    }
+
+    const captchaGroup = el.closest('[data-human-captcha]');
+    if (captchaGroup) {
+      captchaGroup.classList.toggle('is-invalid', isInvalid);
+    }
+
+    if (isInvalid) {
+      if (announce && !announced.has(el)) {
+        announceError(el);
+        announced.add(el);
+      }
+      el.setAttribute('aria-invalid', 'true');
+      linkError(el, true);
+      flagged.add(el);
+    } else if (flagged.has(el) || el.getAttribute('aria-invalid') !== 'true') {
+      el.setAttribute('aria-invalid', 'false');
+      linkError(el, false);
+      flagged.delete(el);
+      announced.delete(el);
+      if (announcedField === el) {
+        clearTimeout(announceTimer);
+        announcer.textContent = '';
+      }
+    }
+  };
+
+  document.querySelectorAll('form input, form select, form textarea').forEach((el) => {
+    if (el.type === 'hidden' || el.closest('.hp-field')) return;
+    el.setAttribute('aria-invalid', 'false');
+  });
+
+  document.addEventListener('blur', (e) => {
+    const el = e.target;
+    if (!el.matches?.('input, select, textarea')) return;
+    if (!supportsUserInvalid) {
+      const st = dirtyState.get(el) || { hasInteracted: false, hasBlurred: false };
+      st.hasBlurred = true;
+      dirtyState.set(el, st);
+    }
+    syncFieldState(el, true);
+  }, true);
+
+  document.addEventListener('input', (e) => {
+    const el = e.target;
+    if (!el.matches?.('input, select, textarea')) return;
+    if (!supportsUserInvalid) {
+      const st = dirtyState.get(el) || { hasInteracted: false, hasBlurred: false };
+      st.hasInteracted = true;
+      dirtyState.set(el, st);
+    }
+    if (el.hasAttribute('aria-invalid')) syncFieldState(el, false);
+  });
+
+  document.addEventListener('change', (e) => syncFieldState(e.target, true), true);
+
+  document.addEventListener('invalid', (e) => {
+    const el = e.target;
+    if (!supportsUserInvalid) {
+      dirtyState.set(el, { hasInteracted: true, hasBlurred: true });
+    }
+    announced.add(el);
+    syncFieldState(el, false);
+  }, true);
+
+  document.addEventListener('reset', (e) => {
+    const form = e.target;
+    setTimeout(() => {
+      [...(form.elements || [])].forEach((el) => {
+        dirtyState.delete(el);
+        el.classList?.remove('user-invalid-fallback');
+        if (el.setCustomValidity) el.setCustomValidity('');
+        syncFieldState(el, false);
+      });
+    });
+  }, true);
+}
+
+function generateCaptchaChallenge(container) {
+  const questionEl = container.querySelector('[data-captcha-question]');
+  const inputEl = container.querySelector('[data-captcha-input]');
+  if (!questionEl || !inputEl) return;
+
+  // Simple addition/subtraction with small numbers (easy for humans, blocks generic bots)
+  const useSubtraction = Math.random() < 0.35;
+  let a, b, answer, text;
+
+  if (useSubtraction) {
+    a = Math.floor(Math.random() * 7) + 5; // 5..11
+    b = Math.floor(Math.random() * (a - 2)) + 1; // 1..(a-2)
+    answer = a - b;
+    text = `Сколько будет ${a} − ${b}?`;
+  } else {
+    a = Math.floor(Math.random() * 8) + 2; // 2..9
+    b = Math.floor(Math.random() * 8) + 1; // 1..8
+    answer = a + b;
+    text = `Сколько будет ${a} + ${b}?`;
+  }
+
+  captchaStateMap.set(container, { answer });
+  questionEl.textContent = text;
+  inputEl.value = '';
+  inputEl.setCustomValidity('');
+  container.classList.remove('is-invalid');
+  inputEl.classList.remove('user-invalid-fallback');
+  inputEl.setAttribute('aria-invalid', 'false');
+}
+
+function validateCaptchaContainer(container) {
+  const state = captchaStateMap.get(container);
+  const inputEl = container.querySelector('[data-captcha-input]');
+  if (!state || !inputEl) return true;
+
+  const raw = inputEl.value.trim();
+  const parsed = Number.parseInt(raw, 10);
+  const isValid = /^\d+$/.test(raw) && parsed === state.answer;
+
+  if (!isValid) {
+    inputEl.setCustomValidity('Пожалуйста, введите правильный ответ на пример.');
+    return false;
+  }
+
+  inputEl.setCustomValidity('');
+  return true;
+}
+
+function resetFormCaptcha(form) {
+  form.querySelectorAll('[data-human-captcha]').forEach((container) => {
+    generateCaptchaChallenge(container);
+  });
+}
+
+function initHumanCaptchas() {
+  document.querySelectorAll('[data-human-captcha]').forEach((container) => {
+    const inputEl = container.querySelector('[data-captcha-input]');
+    const refreshBtn = container.querySelector('[data-captcha-refresh]');
+
+    generateCaptchaChallenge(container);
+
+    refreshBtn?.addEventListener('click', () => {
+      generateCaptchaChallenge(container);
+      inputEl?.focus();
+    });
+
+    inputEl?.addEventListener('input', () => {
+      // Clear error while user is typing (do not show premature errors)
+      inputEl.setCustomValidity('');
+      container.classList.remove('is-invalid');
+    });
+
+    inputEl?.addEventListener('blur', () => {
+      if (inputEl.value.trim() !== '') {
+        validateCaptchaContainer(container);
+      }
+    });
+  });
+}
+
+// ==========================================================================
 // Order Form & Payment Flow
 // ==========================================================================
 function initForms() {
@@ -954,9 +1180,56 @@ function initForms() {
   const successModal = document.getElementById('paymentSuccessModal');
   const toast = document.getElementById('toastNotice');
   const toastMsg = document.getElementById('toastNoticeMsg');
+  let lastSubmitTimestamp = 0;
+
+  if (orderForm && !orderForm.dataset.openedAt) {
+    orderForm.dataset.openedAt = String(Date.now());
+  }
 
   orderForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
+
+    // 1. Honeypot trap check: silently drop automated bot submissions
+    const hpInput = orderForm.querySelector('input[name="website"]');
+    if (hpInput && hpInput.value.trim() !== '') {
+      orderModal?.close();
+      orderForm.reset();
+      resetFormCaptcha(orderForm);
+      return;
+    }
+
+    // 2. Minimum human fill-time check (1.5s)
+    const openedAt = Number(orderForm.dataset.openedAt || 0);
+    const captchaContainer = orderForm.querySelector('[data-human-captcha]');
+    const captchaInput = captchaContainer?.querySelector('[data-captcha-input]');
+
+    if (openedAt && (Date.now() - openedAt) < 1500) {
+      if (captchaContainer && captchaInput) {
+        generateCaptchaChallenge(captchaContainer);
+        captchaInput.setCustomValidity('Пожалуйста, решите пример для подтверждения.');
+        captchaInput.reportValidity();
+        captchaInput.focus();
+      }
+      return;
+    }
+
+    // 3. Human captcha verification
+    if (captchaContainer && !validateCaptchaContainer(captchaContainer)) {
+      captchaInput?.reportValidity();
+      captchaInput?.focus();
+      return;
+    }
+
+    // 4. Rate limit (cooldown 20 seconds between submissions)
+    const now = Date.now();
+    if (lastSubmitTimestamp && (now - lastSubmitTimestamp) < 20000) {
+      if (toast && toastMsg) {
+        toastMsg.textContent = 'Пожалуйста, подождите 20 секунд перед повторной отправкой заявки.';
+        toast.classList.add('show');
+        setTimeout(() => toast.classList.remove('show'), 4000);
+      }
+      return;
+    }
 
     const nameInput = document.getElementById('orderName');
     const contactInput = document.getElementById('orderContact');
@@ -971,10 +1244,12 @@ function initForms() {
     const plan = planInput?.value || 'Печатная тетрадь (Хит)';
     const price = priceInput?.value || '780 ₽';
 
-    if (!email) {
-      emailInput?.focus();
+    if (!email || !orderForm.checkValidity()) {
+      orderForm.reportValidity();
       return;
     }
+
+    lastSubmitTimestamp = now;
 
     // Loading state for submit button
     const originalBtnText = submitBtn ? submitBtn.innerHTML : '';
@@ -1029,6 +1304,7 @@ function initForms() {
     }
 
     orderForm.reset();
+    resetFormCaptcha(orderForm);
   });
 }
 
